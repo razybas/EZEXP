@@ -1,20 +1,27 @@
 # EzExp
 
-**A Mac-style universal file finder for Windows.** EzExp catalogs *every file
-on every fixed drive* into a fast local index, so anything on your PC is one
-search away — no more digging through folders. Finder-style browsing,
-Spotlight-style quick search, real previews, Quick Launch for your apps,
-Obsidian vault support with a link graph, and full file management (create,
-rename, move, drag-and-drop) in a single portable exe.
+**A local-first AI Agent Playground & Folder-Structure Workspace for Windows.**
+EzExp turns your PC's actual folder structure into a live, searchable,
+agent-operable environment. It catalogs *every file on every fixed drive* into
+a fast local index with real-time NTFS USN journal tracking, exposes the entire
+filesystem and GUI to external AI agents via a two-way **MCP server**
+(`ezexp_mcp.py`), and includes a built-in **Agent Dock** that can inspect
+folders, write files, and run Python inside a granted workspace while you watch.
 
-- **Fully local.** No account, no cloud, no telemetry — the code contains no
-  network calls at all. Your index never leaves your PC.
-- **Portable.** One exe (~46 MB). No installer, no admin rights. It keeps its
-  data in `%LOCALAPPDATA%\EzExp` and its settings in the registry, and works
-  the same on any Windows 10/11 PC.
-- **Fast at real scale.** Developed and verified against a live index of
-  **2,179,340 files**: searches and folder opens come back in milliseconds
-  because everything is served from the index, never by walking the disk.
+- **Folder-structure-first agent playground.** Instead of brittle, disconnected
+  tool silos, agents navigate and operate directly on your real directory tree,
+  Obsidian vaults, wikilink graphs, and live desktop UI.
+- **Two-way MCP + Live GUI Control.** Any MCP-compatible agent (Claude,
+  Antigravity, Cursor, etc.) can query millions of indexed files with zero-lock
+  SQLite WAL reads *and* drive the running EzExp window in real time over
+  authenticated localhost IPC (`ezexp/app_ipc.py`).
+- **Fully local & private.** No cloud, no telemetry, no bundled keys — your index
+  never leaves your PC unless you point the built-in Agent Dock at your own API
+  or local Ollama.
+- **Portable & fast at real scale.** One exe (~46 MB), verified against a live
+  index of **2,179,340+ files**: searches and folder opens come back in
+  milliseconds, with live USN journal updates keeping the catalog current
+  without full rescans.
 
 ## Getting EzExp
 
@@ -189,6 +196,33 @@ Nothing is sent anywhere until you configure an endpoint. An advanced
 harness backend (for a local multi-agent harness checkout) is also in the
 same dialog; the endpoint mode above is all most people need.
 
+## MCP Server & Live App Control (`ezexp_mcp.py`)
+
+EzExp includes a full stdio **Model Context Protocol (MCP)** server
+(`ezexp_mcp.py`) backed by `ezexp/app_ipc.py` (an authenticated localhost TCP
+control server with a per-session token in `%LOCALAPPDATA%\EzExp\app_ipc.json`).
+
+Run via stdio:
+
+```powershell
+py D:\exp\ezexp\ezexp_mcp.py
+```
+
+### Read / Query tools (zero-lock read-only SQLite WAL)
+- `search_files` — FTS5 trigram / substring search across all indexed drives
+- `list_folder` — instant folder listing (folders first, then A–Z)
+- `recent_files` — most recently modified files across drives or folders
+- `vault_links` — Obsidian `[[wikilink]]` graph edges for any note
+- `folder_stats` — file/folder counts and total byte size
+- `index_status` — index health, row counts, and scan phase
+
+### Live App-Control tools (drive the running EzExp GUI)
+- `launch_ezexp`, `get_ui_state`, `navigate_to`, `open_spotlight`, `go_back`
+- `set_view_mode` (`list` / `graph`), `set_sort_mode`, `set_panel`, `scroll`, `select_item`
+- `launch_item`, `reveal_in_explorer`, `trigger_rescan` (delta or full rebuild)
+- `file_op` (create, rename, move, copy, delete to Recycle Bin — index-synced)
+- `manage_quicklaunch`, `manage_vaults`, `agent_dock`, `graph_action`
+
 ## How it works
 
 EzExp is structured as a modular PySide6 application package (`ezexp/`)
@@ -238,7 +272,9 @@ the rest:
 
 | File | Purpose |
 |---|---|
-| `ezexp/` | Core package: UI, widgets, indexer, search, graph, shell, agent runtime |
+| `ezexp/` | Core package: UI, widgets, indexer, USN watcher, search, graph, shell, agent runtime, IPC |
+| `ezexp_mcp.py` | Two-way MCP server (read-only WAL queries + live GUI control over localhost IPC) |
+| `ezexp/app_ipc.py` | Authenticated localhost IPC server marshaling agent commands onto the Qt main thread |
 | `app.py` | Application entry point and re-export shim |
 | `_test.py` | Self-contained test suite — run `py _test.py` |
 | `build.bat` | One-click build (bootstraps Python via winget if missing) |
