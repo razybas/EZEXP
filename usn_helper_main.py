@@ -221,7 +221,8 @@ class HelperSession:
             info = j.query()  # captured BEFORE the pass, so the app's
             # replay window covers everything the pass itself changes
             batch = []
-            for row in j.iter_enum():
+            it = j.iter_enum_attrs() if hasattr(j, "iter_enum_attrs") else j.iter_enum()
+            for row in it:
                 batch.append(row)
                 if len(batch) >= ENUM_BATCH_ROWS:
                     self.send(m_enum_batch(drive, batch))

@@ -26,11 +26,11 @@ from ezexp import DB_PATH
 from ezexp import db as db_mod
 from ezexp import usn_journal as _uj
 from ezexp.fsutil import (
-    join_path, split_path, like_escape,
+    join_path, split_path, like_escape, ext_of, category_for, kind_for,
     SKIP_DIR_NAMES, SKIP_FILE_NAMES, REPARSE_ATTR,
 )
 from ezexp.db import (
-    insert_rows, delete_tree, get_meta, set_meta,
+    insert_rows, delete_tree, get_meta, set_meta, fts_drop_ids,
 )
 
 # Re-export the pure journal layer: usn.py's public U1 surface is unchanged.
@@ -141,6 +141,131 @@ def write_checkpoint(conn, drive, journal_id, next_usn):
     set_meta(conn, "usn.%s.next_usn" % drive, str(next_usn))
     conn.commit()
     return next_usn
+
+
+def mft_sync_drive(conn, drive, rows, progress=None, should_run=None):
+    """Populate both frn_map and files (+ FTS5) for a single NTFS drive
+    directly from a streamed MFT pass (FSCTL_ENUM_USN_DATA).
+
+    rows yields (frn, parent_frn, name) or (frn, parent_frn, name, attrs).
+    Returns the number of catalog rows written, or -1 if cancelled.
+    """
+    from ezexp.indexer import drivefs_cache_root, _is_drivefs_cache_path
+
+    drive = drive[:2]
+    root_name = drive.rstrip("\\")
+    cache_root = drivefs_cache_root()
+    if cache_root and not cache_root.lower().startswith(root_name.lower() + "\\"):
+        cache_root = ""
+
+    nodes = {}
+    parent_frns = set()
+    frn_rows = [(drive, ROOT_FRN, 0, root_name)]
+    for row in rows:
+        if should_run is not None and not should_run():
+            return -1
+        frn = _frn(row[0])
+        pfrn = _frn(row[1])
+        name = row[2]
+        attrs = row[3] if len(row) >= 4 else None
+        if frn == ROOT_FRN or not name or name in (".", ".."):
+            continue
+        nodes[frn] = (pfrn, name, attrs)
+        parent_frns.add(pfrn)
+        frn_rows.append((drive, frn, pfrn, name))
+        if progress and len(nodes) % 50000 == 0:
+            progress(drive + "\\", len(nodes))
+
+    if should_run is not None and not should_run():
+        return -1
+
+    # Resolve full paths and apply skip/reparse/cache rules in memory.
+    # path_cache maps frn -> (parent_path, name, is_dir) or None (skipped/orphan).
+    path_cache = {ROOT_FRN: (None, root_name, True)}
+    db_low = DB_PATH.lower()
+
+    for f in nodes:
+        if f in path_cache:
+            continue
+        chain = []
+        seen = set()
+        cur = f
+        while cur not in path_cache and cur in nodes and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            cur = nodes[cur][0]
+        if cur not in path_cache or path_cache[cur] is None:
+            for c in chain:
+                path_cache[c] = None
+            continue
+        p_info = path_cache[cur]
+        base = root_name if cur == ROOT_FRN else (p_info[0] + "\\" + p_info[1])
+        skip_rest = False
+        for c in reversed(chain):
+            if skip_rest:
+                path_cache[c] = None
+                continue
+            _pfrn, nm, attrs = nodes[c]
+            is_dir = bool(attrs & FILE_ATTRIBUTE_DIRECTORY) if attrs is not None else (c in parent_frns)
+            is_reparse = bool(attrs & REPARSE_ATTR) if attrs is not None else False
+            if is_reparse or _scanner_skip(nm, is_dir):
+                path_cache[c] = None
+                skip_rest = True
+                continue
+            full = base + "\\" + nm
+            if cache_root and _is_drivefs_cache_path(full, cache_root):
+                path_cache[c] = None
+                skip_rest = True
+                continue
+            if not is_dir and full.lower() == db_low:
+                path_cache[c] = None
+                continue
+            path_cache[c] = (base, nm, is_dir)
+            base = full
+
+    file_rows = [("", root_name, 1, "", 0, 0.0, drive, "dir", "Folder")]
+    for c, val in path_cache.items():
+        if c == ROOT_FRN or val is None:
+            continue
+        parent, nm, is_dir = val
+        file_rows.append((
+            parent, nm, 1 if is_dir else 0, ext_of(nm),
+            0, 0.0, drive, category_for(nm, is_dir), kind_for(nm, is_dir),
+        ))
+
+    if should_run is not None and not should_run():
+        return -1
+
+    # Write frn_map for this drive
+    conn.execute("DELETE FROM frn_map WHERE drive=?", (drive,))
+    for i in range(0, len(frn_rows), 50000):
+        conn.executemany(
+            "INSERT OR REPLACE INTO frn_map(drive,frn,parent_frn,name) VALUES(?,?,?,?)",
+            frn_rows[i:i + 50000],
+        )
+        conn.commit()
+
+    # Replace files + FTS5 entries for this drive
+    old_ids = [r[0] for r in conn.execute("SELECT id FROM files WHERE drive=?", (drive,))]
+    for i in range(0, len(old_ids), 900):
+        chunk = old_ids[i:i + 900]
+        fts_drop_ids(conn, chunk)
+        conn.executemany("DELETE FROM files WHERE id=?", [(x,) for x in chunk])
+    conn.commit()
+
+    for i in range(0, len(file_rows), 25000):
+        insert_rows(conn, file_rows[i:i + 25000], sync_fts=False)
+        conn.commit()
+        if progress:
+            progress(drive + "\\", min(i + 25000, len(file_rows)))
+
+    if db_mod.FTS_OK:
+        conn.execute(
+            "INSERT INTO fts(rowid, name) SELECT id, name FROM files WHERE drive=?",
+            (drive,),
+        )
+    conn.commit()
+    return len(file_rows)
 
 
 def resolve_frn_path(conn, drive, frn):

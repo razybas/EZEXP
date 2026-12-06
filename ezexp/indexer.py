@@ -3,7 +3,7 @@ import sys
 import time
 import sqlite3
 import threading
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 
 from ezexp import DB_PATH, APP_DIR
 from ezexp.fsutil import (
@@ -20,7 +20,7 @@ from ezexp.search_engine import do_search
 from ezexp.usn_journal import probe as probe_drive
 from ezexp.usn import (
     QueryInfo, read_checkpoint, checkpoint_valid, apply_records,
-    write_checkpoint, _write_frn_rows,
+    write_checkpoint, _write_frn_rows, mft_sync_drive,
 )
 from ezexp.usn_client import UsnClient, UsnUnavailable
 
@@ -409,15 +409,19 @@ def scan_delta(conn, roots, progress=None, should_run=None, watchdog=None):
             watchdog.begin(root)
         drive = root[:2]
         existing = {}
-        for parent, name, mtime, in conn.execute(
+        children_by_parent = {}
+        for parent, name, mtime in conn.execute(
                 "SELECT parent, name, mtime FROM files WHERE drive=? AND is_dir=1", (drive,)):
-            existing[join_path(parent, name)] = mtime
+            p_dir = join_path(parent, name)
+            existing[p_dir] = mtime
+            children_by_parent.setdefault(parent, []).append(p_dir)
         if not existing:
             scan_full(conn, [root], progress, should_run, wipe=False,
                       watchdog=watchdog)
             continue
         stack = [root.rstrip("\\")]
         visited = set()
+        uncommitted_dirs = 0
         while stack and should_run():
             if watchdog is not None and watchdog.deferred(root):
                 break
@@ -437,12 +441,10 @@ def scan_delta(conn, roots, progress=None, should_run=None, watchdog=None):
                 continue
             old_mtime = existing.get(d)
             if old_mtime is not None and abs(cur_mtime - old_mtime) < MTIME_EPS:
-                # unchanged — keep walking into known child dirs
+                # unchanged — keep walking into known child dirs (in-memory lookup)
                 if watchdog is not None:
                     watchdog.touch(root)
-                for parent, name in conn.execute(
-                        "SELECT parent, name FROM files WHERE parent=? AND is_dir=1", (d,)):
-                    child_p = join_path(parent, name)
+                for child_p in children_by_parent.get(d, ()):
                     if not (cache_root and _is_drivefs_cache_path(child_p, cache_root)):
                         stack.append(child_p)
                 continue
@@ -532,23 +534,29 @@ def scan_delta(conn, roots, progress=None, should_run=None, watchdog=None):
                 for r in new_rows:
                     if r[2]:
                         stack.append(join_path(d, r[1]))
-            # a lock hit at this commit must not drop the dir's txn:
-            # sqlite keeps it open, the retry just commits it again
-            _locked_retry(conn, conn.commit, rollback=False)
+            uncommitted_dirs += 1
+            if uncommitted_dirs >= 50:
+                _locked_retry(conn, conn.commit, rollback=False)
+                uncommitted_dirs = 0
             if watchdog is not None:
                 watchdog.touch(root)
             if progress:
                 progress(d, changed_items)
+        if uncommitted_dirs:
+            _locked_retry(conn, conn.commit, rollback=False)
         if watchdog is not None:
             watchdog.finish(root)
+    return changed_items
 
 USN_RETRY_SECS = 30
+NON_USN_POLL_SECS = 10
 
 # Set while IndexerThread._run_once is scanning: the watcher defers its
 # enum bootstrap and delta-once until the scan finishes. Without this a
 # first bootstrap after a catalog wipe launches a FULL scan per drive in
 # parallel with the user's rebuild (live-caught: the rebuild crawled).
 _INDEXER_BUSY = threading.Event()
+_BOOTSTRAP_LOCK = threading.Lock()
 
 class UsnWatcher(QThread):
     """Live tail of the USN helper, one client session at a time.
@@ -562,6 +570,7 @@ class UsnWatcher(QThread):
     behaviour; the periodic/startup delta scan is untouched and remains
     the safety net for ALL drives."""
     usn_status = Signal(str)
+    catalog_changed = Signal()
 
     def __init__(self, client_factory=None, conn_factory=None, delta_fn=None):
         super().__init__()
@@ -571,9 +580,33 @@ class UsnWatcher(QThread):
         self._make_client = client_factory or UsnClient
         self._make_conn = conn_factory or db_connect
         self._delta_once = delta_fn or scan_delta
+        self._state_lock = threading.Lock()
+        self._live_from_cp = set()
+        self._checked_drives = set()
+        self._expected_drives = set()
+        self._ready_event = threading.Event()
 
     def stop(self):
         self._stop = True
+        self._ready_event.set()
+
+    def _mark_drive_checked(self, drive, live):
+        with self._state_lock:
+            if live:
+                self._live_from_cp.add(drive)
+            else:
+                self._live_from_cp.discard(drive)
+            self._checked_drives.add(drive)
+            if self._expected_drives <= self._checked_drives:
+                self._ready_event.set()
+
+    def wait_initial_check(self, timeout=3.0):
+        """Wait briefly for the initial per-drive USN checkpoint validation
+        and return the set of drive letters (e.g. {'C:', 'D:'}) that are
+        live from a valid checkpoint."""
+        self._ready_event.wait(timeout)
+        with self._state_lock:
+            return set(self._live_from_cp)
 
     def _emit_status(self):
         line = "Live: " + " · ".join(
@@ -603,6 +636,7 @@ class UsnWatcher(QThread):
                         client = None
                         for root in fixed_drives():
                             self._set_mode(root[:2], "delta")
+                        self._ready_event.set()
                         self._sleep(USN_RETRY_SECS)  # reconnect replays
                 if self._stop:
                     break
@@ -611,7 +645,7 @@ class UsnWatcher(QThread):
                 finally:
                     client.close()
         except Exception:
-            pass  # the watcher must never take the app down; delta net holds
+            self._ready_event.set()  # the watcher must never take the app down; delta net holds
 
     def _session(self, client):
         ok = {d for d, p in (client.ready or {}).items() if p == "ok"}
@@ -620,6 +654,10 @@ class UsnWatcher(QThread):
             if d not in ok:
                 self._set_mode(d, "delta")  # USN is set by the worker
                 # only once it is actually live, never optimistically
+        with self._state_lock:
+            self._expected_drives = set(ok)
+            if not ok:
+                self._ready_event.set()
         workers = []
         for d in sorted(ok):
             t = threading.Thread(target=self._drive_worker,
@@ -647,13 +685,26 @@ class UsnWatcher(QThread):
                     state = self._try_live_from_checkpoint(client, conn, drive)
                     first = False
                     if state == "dead" or self._stop:
+                        self._mark_drive_checked(drive, False)
                         return
+                    self._mark_drive_checked(drive, state == "live")
                 else:
                     state = "invalid"  # stale: go straight to the enum
                 if state != "live":
-                    if not self._bootstrap_via_pipe(client, conn, drive):
-                        self._set_mode(drive, "delta")
+                    while _INDEXER_BUSY.is_set() and not self._stop:
+                        time.sleep(0.5)  # wait for active scan before touching frn_map
+                    if self._stop:
                         return
+                    with _BOOTSTRAP_LOCK:
+                        while _INDEXER_BUSY.is_set() and not self._stop:
+                            time.sleep(0.5)
+                        if self._stop:
+                            return
+                        # Re-check: IndexerThread may have just MFT-synced this drive
+                        if self._try_live_from_checkpoint(client, conn, drive) != "live":
+                            if not self._bootstrap_via_pipe(client, conn, drive):
+                                self._set_mode(drive, "delta")
+                                return
                 self._set_mode(drive, "USN")
                 outcome = self._consume(client, conn, drive)
                 if outcome == "stale":
@@ -662,10 +713,11 @@ class UsnWatcher(QThread):
                     self._set_mode(drive, "delta")
                 return
         except UsnUnavailable:
-            pass  # pipe dropped: the session ends and reconnects
+            self._mark_drive_checked(drive, False)  # pipe dropped: the session ends and reconnects
         except sqlite3.Error:
             # a transient lock/failure must not kill the thread silently:
             # mark the drive delta; the ~30 s reconnect re-bootstraps it
+            self._mark_drive_checked(drive, False)
             self._set_mode(drive, "delta")
         finally:
             if conn is not None:
@@ -721,6 +773,7 @@ class UsnWatcher(QThread):
         try:
             self._delta_once(conn, [drive + "\\"], None,
                              lambda: not self._stop)
+            self.catalog_changed.emit()
         except Exception:
             pass  # a failing delta must not kill the watcher
         client.send_subscribe(drive, nxt)
@@ -751,10 +804,12 @@ class UsnWatcher(QThread):
                 while _INDEXER_BUSY.is_set() and not self._stop:
                     time.sleep(0.5)  # scan started between read and apply
                 try:
-                    apply_records(conn, drive, msg["records"])
+                    applied, _skipped = apply_records(conn, drive, msg["records"])
                     set_meta(conn, "usn.%s.next_usn" % drive,
                              str(msg["next_usn"]))
                     conn.commit()
+                    if applied > 0:
+                        self.catalog_changed.emit()
                 except sqlite3.Error:
                     # the checkpoint did not advance, so the reconnect
                     # replays this batch — no loss
@@ -771,6 +826,7 @@ class UsnWatcher(QThread):
         return "stop"
 
 _USN_WATCHER = None
+_NON_USN_WATCHER = None
 
 def _usn_watcher():
     """The watcher is a singleton so the 10-minute indexer restarts do
@@ -779,6 +835,75 @@ def _usn_watcher():
     if _USN_WATCHER is None:
         _USN_WATCHER = UsnWatcher()
     return _USN_WATCHER
+
+
+class NonUsnWatcher(QThread):
+    """Quietly polls non-USN drives (e.g. Google Drive G:) every 10 seconds
+    without flashing the UI spinner or refreshing unless changes are found."""
+    catalog_changed = Signal()
+
+    def __init__(self, poll_secs=NON_USN_POLL_SECS):
+        super().__init__()
+        self._stop = False
+        self._poll_secs = poll_secs
+
+    def stop(self):
+        self._stop = True
+
+    def _sleep(self, secs):
+        end = time.monotonic() + secs
+        while not self._stop and time.monotonic() < end:
+            time.sleep(0.25)
+
+    def run(self):
+        conn = None
+        try:
+            conn = db_connect()
+            while not self._stop:
+                self._sleep(self._poll_secs)
+                if self._stop:
+                    break
+                while _INDEXER_BUSY.is_set() and not self._stop:
+                    time.sleep(0.5)
+                if self._stop:
+                    break
+                roots = [
+                    r for r in fixed_drives()
+                    if probe_drive(r[:2]) != "ok"
+                ]
+                if not roots:
+                    continue
+                try:
+                    changed = scan_delta(
+                        conn,
+                        roots,
+                        None,
+                        lambda: not self._stop and not _INDEXER_BUSY.is_set(),
+                    )
+                    if changed and changed > 0:
+                        self.catalog_changed.emit()
+                except sqlite3.Error:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _non_usn_watcher():
+    global _NON_USN_WATCHER
+    if _NON_USN_WATCHER is None:
+        _NON_USN_WATCHER = NonUsnWatcher()
+    return _NON_USN_WATCHER
 
 class SearchWorker(QThread):
     have = Signal(int, str, list, str)
@@ -818,36 +943,53 @@ class IndexerThread(QThread):
     progress = Signal(str, int)
     done = Signal(int, str)  # total, error-or-empty
     usn_status = Signal(str)  # per-drive live mode line, e.g. "Live: C: USN · D: delta"
+    catalog_changed = Signal()  # emitted when live USN updates commit to the catalog
     root_deferred = Signal(str)  # Fix 2: "G: deferred (no progress)"
     scan_kind = Signal(str)  # D2: "full" or "delta", emitted once per run
 
-    def __init__(self, rebuild=False):
+    def __init__(self, rebuild=False, force_delta=False):
         super().__init__()
         self.rebuild = rebuild
+        self.force_delta = force_delta
         self._stop = False
 
     def stop(self):
         self._stop = True
-        # the watcher is app-lifetime: the existing indexer stop path
-        # ends it too (app.py calls stop()+wait() on shutdown)
-        global _USN_WATCHER
-        w = _USN_WATCHER
-        if w is not None:
-            w.stop()
-            w.wait(2000)
+        # the watchers are app-lifetime: the existing indexer stop path
+        # ends them too (app.py calls stop()+wait() on shutdown)
+        global _USN_WATCHER, _NON_USN_WATCHER
+        for w in (_USN_WATCHER, _NON_USN_WATCHER):
+            if w is not None:
+                w.stop()
+                w.wait(2000)
 
     def _ensure_usn_watcher(self):
         if os.environ.get("EZEXP_NO_USN"):
             return  # hermetic test runs; the battery exercises the live path
         try:
             w = _usn_watcher()
+            w.usn_status.connect(self.usn_status, Qt.UniqueConnection)
+            w.catalog_changed.connect(self.catalog_changed, Qt.UniqueConnection)
             if not w.isRunning():
-                w.usn_status.connect(self.usn_status)
                 w.start(QThread.LowPriority)
         except Exception:
             pass  # the watcher must never block indexing; delta net holds
+        try:
+            nw = _non_usn_watcher()
+            nw.catalog_changed.connect(self.catalog_changed, Qt.UniqueConnection)
+            if not nw.isRunning():
+                nw.start(QThread.LowPriority)
+        except Exception:
+            pass
 
     def _run_once(self):
+        live_drives = set()
+        if (not self.rebuild and not self.force_delta
+                and not os.environ.get("EZEXP_NO_USN")):
+            try:
+                live_drives = _usn_watcher().wait_initial_check(timeout=3.0)
+            except Exception:
+                live_drives = set()
         conn = None
         _INDEXER_BUSY.set()
         try:
@@ -874,11 +1016,6 @@ class IndexerThread(QThread):
 
             wd = None
             try:
-                if not os.environ.get("EZEXP_NO_USN"):
-                    virtual = _virtual_roots(roots)
-                    if virtual:
-                        wd = RootWatchdog(virtual, on_defer=defer_note)
-                        wd.start()
                 # D2: full scan ONLY for an explicit Rebuild or an empty
                 # catalog; a populated catalog with a missing/stale stamp
                 # resumes as a delta (the delta is the witness) and the
@@ -886,13 +1023,69 @@ class IndexerThread(QThread):
                 files_count = conn.execute(
                     "SELECT COUNT(*) FROM files").fetchone()[0]
                 full = launch_needs_full(self.rebuild, phase, files_count)
-                self.scan_kind.emit("full" if full else "delta")
-                if full:
-                    scan_full(conn, roots, prog, alive, watchdog=wd)
+                need_mft_repair = (
+                    not full
+                    and not self.force_delta
+                    and not os.environ.get("EZEXP_NO_USN")
+                    and get_meta(conn, "mft_synced") != "1"
+                )
+                if full or need_mft_repair:
+                    scan_roots = roots
+                elif phase == "full_done" and not self.force_delta and live_drives:
+                    # Drives already live on USN from a valid checkpoint
+                    # replay missed changes directly without a full-tree
+                    # directory walk on every app launch.
+                    scan_roots = [
+                        r for r in roots
+                        if not (
+                            r[:2] in live_drives
+                            and conn.execute(
+                                "SELECT 1 FROM files WHERE drive=? LIMIT 1",
+                                (r[:2],),
+                            ).fetchone() is not None
+                        )
+                    ]
                 else:
-                    scan_delta(conn, roots, prog, alive, watchdog=wd)
-                    if alive() and get_meta(conn, "phase") != "full_done":
-                        set_meta(conn, "phase", "full_done")
+                    scan_roots = roots
+                if scan_roots and not os.environ.get("EZEXP_NO_USN"):
+                    virtual = _virtual_roots(scan_roots)
+                    if virtual:
+                        wd = RootWatchdog(virtual, on_defer=defer_note)
+                        wd.start()
+                self.scan_kind.emit("full" if full else "delta")
+                mft_drives = set()
+                if not self.force_delta and scan_roots and not os.environ.get("EZEXP_NO_USN"):
+                    # EzExpUsnHelper serves a single pipe instance at a time:
+                    # release UsnWatcher's connection before MFT sync, then restart it.
+                    global _USN_WATCHER
+                    w = _USN_WATCHER
+                    if w is not None and w.isRunning():
+                        w.stop()
+                        w.wait(3000)
+                    _USN_WATCHER = None
+                    mft_drives = _mft_sync_roots(conn, scan_roots, prog, alive)
+                    if alive():
+                        self._ensure_usn_watcher()
+                fs_roots = [r for r in scan_roots if r[:2] not in mft_drives]
+                if full:
+                    if mft_drives:
+                        if fs_roots:
+                            scan_full(conn, fs_roots, prog, alive, wipe=False, watchdog=wd)
+                        if alive():
+                            set_meta(conn, "phase", "full_done")
+                            set_meta(conn, "full_done_roots", "")
+                            set_meta(conn, "mft_synced", "1")
+                            conn.commit()
+                    else:
+                        scan_full(conn, scan_roots, prog, alive, wipe=True, watchdog=wd)
+                else:
+                    if fs_roots:
+                        scan_delta(conn, fs_roots, prog, alive, watchdog=wd)
+                    if alive():
+                        if mft_drives:
+                            set_meta(conn, "mft_synced", "1")
+                        if get_meta(conn, "phase") != "full_done":
+                            set_meta(conn, "phase", "full_done")
                         conn.commit()
             finally:
                 if wd is not None:
@@ -930,3 +1123,44 @@ class IndexerThread(QThread):
             except Exception as exc:
                 self.done.emit(-1, str(exc))
                 return
+
+def _mft_sync_roots(conn, roots, progress, alive):
+    """Stream MFT entries from EzExpUsnHelper for eligible NTFS whole-drive
+    roots so full rebuilds and wrapped-journal recoveries finish in seconds.
+    Returns the set of drive letters ('C:', ...) successfully synced."""
+    if os.environ.get("EZEXP_NO_USN"):
+        return set()
+    synced = set()
+    client = None
+    try:
+        client = UsnClient(connect_wait=5.0)
+        client.connect()
+        ok = {d for d, p in (client.ready or {}).items() if p == "ok"}
+        for root in roots:
+            if not alive():
+                break
+            drive = root[:2]
+            if len(root.rstrip("\\")) > 2 or drive not in ok or drive in synced:
+                continue
+            def rows():
+                for r in client.enum_rows(drive):
+                    if not alive():
+                        raise UsnUnavailable("stopped")
+                    yield r
+            n = mft_sync_drive(conn, drive, rows(), progress=progress, should_run=alive)
+            le = client.last_enum
+            if n >= 0 and le is not None and le[0] == drive:
+                write_checkpoint(conn, drive, le[1], le[2])
+                synced.add(drive)
+    except UsnUnavailable as exc:
+        _log_defer("MFT", 0)
+        print("EzExp MFT sync unavailable:", exc, flush=True)
+    except Exception as exc:
+        print("EzExp MFT sync error:", exc, flush=True)
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return synced

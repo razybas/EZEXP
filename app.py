@@ -113,6 +113,7 @@ from ezexp.hotkey import (
     WM_HOTKEY, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, HOTKEY_ID,
     HotkeyFilter, register_hotkey, unregister_hotkey,
 )
+from ezexp.app_ipc import AppControlServer
 
 _single_instance_lock = None
 
@@ -170,6 +171,9 @@ def main():
     spot = Spotlight(worker)
     spot.main = win
 
+    ipc_srv = AppControlServer(win, spot)
+    ipc_srv.start()
+
     def toggle_spotlight():
         if spot.isVisible():
             spot.hide()
@@ -198,6 +202,7 @@ def main():
 
     rc = app.exec()
 
+    ipc_srv.stop()
     worker.stop()
     if win._indexer and win._indexer.isRunning():
         win._indexer.stop()

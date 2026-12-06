@@ -96,8 +96,13 @@ def m_journal_info(drive, info):
 
 
 def m_enum_batch(drive, rows):
-    return {"type": "enum_batch", "drive": drive,
-            "rows": [[int(f), int(p), n] for f, p, n in rows]}
+    out = []
+    for r in rows:
+        if len(r) >= 4:
+            out.append([int(r[0]), int(r[1]), r[2], int(r[3])])
+        else:
+            out.append([int(r[0]), int(r[1]), r[2]])
+    return {"type": "enum_batch", "drive": drive, "rows": out}
 
 
 def m_enum_done(drive, journal_id, next_usn):

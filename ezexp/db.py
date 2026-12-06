@@ -152,16 +152,21 @@ def insert_rows(conn, rows, sync_fts=True):
     """rows: (parent, name, is_dir, ext, size, mtime, drive, category, kind)"""
     if not rows:
         return
+    new_keys = []
+    if sync_fts and FTS_OK:
+        for r in rows:
+            if conn.execute(
+                "SELECT 1 FROM files WHERE parent=? AND name=?", (r[0], r[1])
+            ).fetchone() is None:
+                new_keys.append((r[0], r[1]))
     conn.executemany(
         "INSERT OR IGNORE INTO files(parent,name,is_dir,ext,size,mtime,drive,category,kind)"
         " VALUES(?,?,?,?,?,?,?,?,?)", rows)
-    if sync_fts and FTS_OK:
+    if sync_fts and FTS_OK and new_keys:
         conn.executemany(
             "INSERT INTO fts(rowid, name)"
             " SELECT id, name FROM files WHERE parent=? AND name=?",
-            [(r[0], r[1]) for r in rows])
-        # De-duplicate defensively: a rowid that somehow got indexed twice.
-        conn.execute("DELETE FROM fts WHERE rowid NOT IN (SELECT id FROM files)")
+            new_keys)
 
 def delete_tree(conn, path):
     """Remove an item (file or directory) and all descendants from the index."""

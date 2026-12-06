@@ -417,6 +417,11 @@ class MainWindow(FramelessWindow):
         self._search_debounce.setInterval(150)
         self._search_debounce.timeout.connect(self.refresh_view)
 
+        self._usn_refresh_debounce = QTimer(self)
+        self._usn_refresh_debounce.setSingleShot(True)
+        self._usn_refresh_debounce.setInterval(500)
+        self._usn_refresh_debounce.timeout.connect(self._on_usn_catalog_changed)
+
         self._spinner = QTimer(self)
         self._spinner.setInterval(110)
         self._spinner.timeout.connect(self._tick_spinner)
@@ -611,7 +616,7 @@ class MainWindow(FramelessWindow):
         self.rescan_btn.setObjectName("sideAction")
         self.rescan_btn.setIcon(place_icon("drive"))
         self.rescan_btn.setCursor(Qt.PointingHandCursor)
-        self.rescan_btn.clicked.connect(lambda: self.start_indexer(False))
+        self.rescan_btn.clicked.connect(lambda: self.start_indexer(False, force_delta=True))
         sbar.addWidget(self.rescan_btn)
         self.rebuild_btn = QPushButton("  Rebuild index", self.sidebar)
         self.rebuild_btn.setObjectName("sideAction")
@@ -1315,7 +1320,7 @@ class MainWindow(FramelessWindow):
             self.refresh_view()
 
     # ---- indexing ------------------------------------------------------------
-    def start_indexer(self, rebuild):
+    def start_indexer(self, rebuild, force_delta=False):
         self._last_index_rebuild = rebuild
         self._index_lock_retried = False
         if self._indexer and self._indexer.isRunning():
@@ -1334,10 +1339,11 @@ class MainWindow(FramelessWindow):
             t0 = time.time()
             while self._analyzer_running and time.time() - t0 < 15:
                 time.sleep(0.2)
-        self._indexer = IndexerThread(rebuild=rebuild)
+        self._indexer = IndexerThread(rebuild=rebuild, force_delta=force_delta)
         self._indexer.progress.connect(self.on_index_progress)
         self._indexer.done.connect(self.on_index_done)
         self._indexer.usn_status.connect(self.on_usn_status)
+        self._indexer.catalog_changed.connect(self._usn_refresh_debounce.start)
         self._indexer.root_deferred.connect(self.on_root_deferred)
         self._indexer.scan_kind.connect(self.on_scan_kind)
         self._deferred_notes = []
@@ -1425,6 +1431,13 @@ class MainWindow(FramelessWindow):
         self._usn_live = text
         if not (self._indexer and self._indexer.isRunning()):
             self.status_right.setText(text)
+
+    def _on_usn_catalog_changed(self):
+        """Refresh the active view when live USN updates commit to the catalog."""
+        if not (self._indexer and self._indexer.isRunning()):
+            self.refresh_view()
+            if self.view_mode == "graph":
+                self.refresh_graph()
 
     def _retry_last_index(self):
         self._index_pending = None

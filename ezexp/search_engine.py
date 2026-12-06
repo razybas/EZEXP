@@ -1,7 +1,7 @@
 import os
 import time
 
-from ezexp.fsutil import like_escape
+from ezexp.fsutil import like_escape, join_path
 import sqlite3
 from ezexp.db import db_connect, thread_conn, ROW_FIELDS, ROW_FIELDS_F, _row_dict
 
@@ -98,6 +98,8 @@ def do_search(conn, query, place=None, cat="all", limit=600):
         cur = conn.execute("SELECT " + ROW_FIELDS + base + conds_sql + order,
                            args + [limit])
         rows = [_row_dict(r) for r in cur.fetchall()]
+        if place and any((r["mtime"] or 0.0) == 0.0 for r in rows):
+            _hydrate_folder_stats(conn, rows)
 
     if q:
         def rank(r):
@@ -117,3 +119,30 @@ def do_search(conn, query, place=None, cat="all", limit=600):
         truncated = len(rows) >= limit
         note = "browse"
     return rows, ("truncated" if truncated else "")
+
+
+def _hydrate_folder_stats(conn, rows):
+    """Lazily populate size/mtime for MFT-indexed rows when a folder is browsed."""
+    updates = []
+    for r in rows:
+        if (r["mtime"] or 0.0) != 0.0 or not r["parent"]:
+            continue
+        full = join_path(r["parent"], r["name"])
+        try:
+            st = os.stat(full, follow_symlinks=False)
+        except OSError:
+            continue
+        sz = 0 if r["is_dir"] else st.st_size
+        mt = st.st_mtime
+        r["size"] = sz
+        r["mtime"] = mt
+        updates.append((sz, mt, r["parent"], r["name"]))
+    if updates:
+        try:
+            conn.executemany(
+                "UPDATE files SET size=?, mtime=? WHERE parent=? AND name=?",
+                updates,
+            )
+            conn.commit()
+        except sqlite3.Error:
+            pass

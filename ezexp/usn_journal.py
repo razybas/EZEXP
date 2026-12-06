@@ -159,12 +159,9 @@ class UsnJournal:
         next_usn = struct.unpack_from("<Q", raw, 0)[0]
         return next_usn, raw[8:]
 
-    def iter_enum(self):
+    def iter_enum_attrs(self):
         """One MFT pass via FSCTL_ENUM_USN_DATA, streamed record by
-        record: yields (frn, parent_frn, name). The volume root arrives
-        as frn 5. HighUsn must be a REAL USN bound — the journal's
-        current NextUsn; a saturated 0xFFFF...F range returns zero
-        records on real volumes (live-verified in the U2 battery)."""
+        record: yields (frn, parent_frn, name, attrs)."""
         high = self.query().next_usn
         start = 0
         while True:
@@ -177,9 +174,18 @@ class UsnJournal:
                 raise
             start = struct.unpack_from("<Q", raw, 0)[0]
             for rec in parse_records(raw[8:]):
-                yield (rec.frn, rec.parent_frn, rec.name)
+                yield (rec.frn, rec.parent_frn, rec.name, rec.attrs)
             if start == 0:
                 break  # no forward progress; do not spin
+
+    def iter_enum(self):
+        """One MFT pass via FSCTL_ENUM_USN_DATA, streamed record by
+        record: yields (frn, parent_frn, name). The volume root arrives
+        as frn 5. HighUsn must be a REAL USN bound — the journal's
+        current NextUsn; a saturated 0xFFFF...F range returns zero
+        records on real volumes (live-verified in the U2 battery)."""
+        for frn, pfrn, name, _attrs in self.iter_enum_attrs():
+            yield (frn, pfrn, name)
 
     def enum(self):
         """The whole MFT pass as a list (U1 seam)."""
